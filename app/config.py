@@ -61,14 +61,14 @@ def load_settings() -> Settings:
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        cache_max_mb = max(20, int(os.getenv("CACHE_MAX_MB", "120")))
+        cache_max_mb = max(20, int(os.getenv("CACHE_MAX_MB", "50")))
     except ValueError:
-        cache_max_mb = 120
+        cache_max_mb = 50
 
     try:
-        jm_workers = max(2, min(16, int(os.getenv("JM_WORKERS", "6"))))
+        jm_workers = max(1, min(8, int(os.getenv("JM_WORKERS", "2"))))
     except ValueError:
-        jm_workers = 6
+        jm_workers = 2
 
     try:
         port = int(os.getenv("PORT", "7860"))

@@ -10,6 +10,6 @@ services:
       - key: AUTH_SECRET
         generateValue: true
       - key: CACHE_MAX_MB
-        value: "100"
+        value: "50"
       - key: JM_WORKERS
-        value: "6"
+        value: "2"

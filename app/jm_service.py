@@ -88,20 +88,22 @@ class JmService:
     def __init__(self) -> None:
         self._thread_local = threading.local()
         self._option = self._build_option()
-        self._album_cache = _TTLCache(maxsize=128, ttl=600)
-        self._photo_cache = _TTLCache(maxsize=256, ttl=600)
-        self._discover_cache = _TTLCache(maxsize=64, ttl=300)
+        self._album_cache = _TTLCache(maxsize=32, ttl=300)
+        self._photo_cache = _TTLCache(maxsize=48, ttl=300)
+        self._discover_cache = _TTLCache(maxsize=16, ttl=300)
         self._key_locks_guard = threading.Lock()
         self._key_locks: Dict[str, threading.Lock] = {}
+        self._decode_sem = threading.Semaphore(max(1, min(2, settings.jm_workers)))
         self._evict_lock = threading.Lock()
         self._last_evict_ts = 0.0
+        self._cleanup_stale_tmp_files(max_age_seconds=0)
 
     @staticmethod
     def _build_option() -> JmOption:
         option_dict: Dict[str, Any] = {
             "client": {
                 "impl": settings.jm_client_impl,
-                "retry_times": 3,
+                "retry_times": 2,
             },
             "download": {
                 "cache": True,
@@ -145,6 +147,20 @@ class JmService:
                 self._key_locks[cache_key] = lock
             return lock
 
+    def _cleanup_stale_tmp_files(self, max_age_seconds: int = 300) -> None:
+        now = time.time()
+        try:
+            for entry in settings.cache_dir.iterdir():
+                if not entry.is_file() or not entry.name.startswith("_tmp_"):
+                    continue
+                try:
+                    if max_age_seconds == 0 or (now - entry.stat().st_mtime) > max_age_seconds:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
     def _maybe_evict_disk_cache(self) -> None:
         now = time.monotonic()
         if now - self._last_evict_ts < 30:
@@ -153,6 +169,7 @@ class JmService:
             return
         try:
             self._last_evict_ts = now
+            self._cleanup_stale_tmp_files(max_age_seconds=300)
             files: List[Tuple[float, int, Path]] = []
             total_size = 0
             for entry in settings.cache_dir.iterdir():
@@ -458,46 +475,67 @@ class JmService:
             "pages": pages,
         }
 
-    def get_cover_bytes(self, album_id: str) -> Tuple[bytes, str]:
+    @staticmethod
+    def _detect_file_mime(path: Path) -> str:
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(16)
+            return _detect_image_mime(head)
+        except OSError:
+            return "image/jpeg"
+
+    def _touch_cached_file(self, cache_path: Path) -> bool:
+        if not cache_path.is_file():
+            return False
+        try:
+            if cache_path.stat().st_size <= 0:
+                return False
+            try:
+                os.utime(cache_path, None)
+            except OSError:
+                pass
+            return True
+        except OSError:
+            return False
+
+    def get_cover_path(self, album_id: str) -> Tuple[Path, str]:
         album_id = album_id.strip()
         cache_key = f"cover_{_sanitize_key(album_id)}"
         cache_path = settings.cache_dir / f"{cache_key}.jpg"
 
-        cached = self._read_cached_file(cache_path)
-        if cached is not None:
-            return cached, _detect_image_mime(cached)
+        if self._touch_cached_file(cache_path):
+            return cache_path, self._detect_file_mime(cache_path)
 
         lock = self._lock_for(cache_key)
         with lock:
-            cached = self._read_cached_file(cache_path)
-            if cached is not None:
-                return cached, _detect_image_mime(cached)
+            if self._touch_cached_file(cache_path):
+                return cache_path, self._detect_file_mime(cache_path)
 
             # Must end with .jpg so jmcomic/Pillow recognizes the image format
             tmp_path = settings.cache_dir / f"_tmp_{cache_key}_{uuid.uuid4().hex}.jpg"
             client = self._get_client()
             try:
-                client.download_album_cover(album_id, str(tmp_path))
+                with self._decode_sem:
+                    client.download_album_cover(album_id, str(tmp_path))
                 if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
                     raise JmServiceError("封面下载失败", status_code=502)
                 os.replace(tmp_path, cache_path)
-                data = cache_path.read_bytes()
             except Exception as cover_exc:
                 tmp_path.unlink(missing_ok=True)
                 # Fallback: resolve first chapter's photo_id and use page 0 as cover
                 try:
                     album_info = self.get_album(album_id)
                     first_pid = album_info["chapters"][0]["photo_id"] if album_info.get("chapters") else album_id
-                    return self.get_page_bytes(first_pid, 0)
+                    return self.get_page_path(first_pid, 0)
                 except Exception:
                     if isinstance(cover_exc, JmServiceError):
                         raise cover_exc
                     raise JmServiceError(f"获取封面失败：{cover_exc}", status_code=502) from cover_exc
 
         self._maybe_evict_disk_cache()
-        return data, _detect_image_mime(data)
+        return cache_path, self._detect_file_mime(cache_path)
 
-    def get_page_bytes(self, photo_id: str, index: int) -> Tuple[bytes, str]:
+    def get_page_path(self, photo_id: str, index: int) -> Tuple[Path, str]:
         photo_id = photo_id.strip()
         photo = self._get_photo_detail_obj(photo_id)
         if index < 0 or index >= len(photo):
@@ -506,26 +544,24 @@ class JmService:
         cache_key = f"page_{_sanitize_key(photo_id)}_{index:04d}"
         cache_path = settings.cache_dir / f"{cache_key}.jpg"
 
-        cached = self._read_cached_file(cache_path)
-        if cached is not None:
-            return cached, _detect_image_mime(cached)
+        if self._touch_cached_file(cache_path):
+            return cache_path, self._detect_file_mime(cache_path)
 
         lock = self._lock_for(cache_key)
         with lock:
-            cached = self._read_cached_file(cache_path)
-            if cached is not None:
-                return cached, _detect_image_mime(cached)
+            if self._touch_cached_file(cache_path):
+                return cache_path, self._detect_file_mime(cache_path)
 
             image_detail = photo[index]
             # Use .jpg suffix on temp path so PIL/jmcomic detects format cleanly
             tmp_path = settings.cache_dir / f"_tmp_{cache_key}_{uuid.uuid4().hex}.jpg"
             client = self._get_client()
             try:
-                client.download_by_image_detail(image_detail, str(tmp_path), decode_image=True)
+                with self._decode_sem:
+                    client.download_by_image_detail(image_detail, str(tmp_path), decode_image=True)
                 if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
                     raise JmServiceError("图片下载为空", status_code=502)
                 os.replace(tmp_path, cache_path)
-                data = cache_path.read_bytes()
             except JmServiceError:
                 tmp_path.unlink(missing_ok=True)
                 raise
@@ -534,7 +570,15 @@ class JmService:
                 raise JmServiceError(f"加载第 {index + 1} 页图片失败：{exc}", status_code=502) from exc
 
         self._maybe_evict_disk_cache()
-        return data, _detect_image_mime(data)
+        return cache_path, self._detect_file_mime(cache_path)
+
+    def get_cover_bytes(self, album_id: str) -> Tuple[bytes, str]:
+        path, media_type = self.get_cover_path(album_id)
+        return path.read_bytes(), media_type
+
+    def get_page_bytes(self, photo_id: str, index: int) -> Tuple[bytes, str]:
+        path, media_type = self.get_page_path(photo_id, index)
+        return path.read_bytes(), media_type
 
 
 jm_service = JmService()

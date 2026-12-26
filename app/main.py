@@ -134,9 +134,9 @@ async def get_cover(album_id: str):
     extracted = extract_album_id(album_id)
     if not extracted:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="无效的漫画编号")
-    data, media_type = await run_blocking(jm_service.get_cover_bytes, extracted)
-    return Response(
-        content=data,
+    path, media_type = await run_blocking(jm_service.get_cover_path, extracted)
+    return FileResponse(
+        path=path,
         media_type=media_type,
         headers={"Cache-Control": "private, max-age=3600"},
     )
@@ -155,9 +155,9 @@ async def get_photo_page(photo_id: str, index: int):
     extracted = extract_album_id(photo_id)
     if not extracted:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="无效的章节编号")
-    data, media_type = await run_blocking(jm_service.get_page_bytes, extracted, index)
-    return Response(
-        content=data,
+    path, media_type = await run_blocking(jm_service.get_page_path, extracted, index)
+    return FileResponse(
+        path=path,
         media_type=media_type,
         headers={"Cache-Control": "private, max-age=3600"},
     )
