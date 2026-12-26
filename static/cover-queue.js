@@ -17,7 +17,10 @@ function pumpQueue() {
     activeCount++;
     const attempt = Number(img.dataset.attempt || "0");
 
+    let done = false;
     const finish = () => {
+      if (done) return;
+      done = true;
       activeCount = Math.max(0, activeCount - 1);
       pumpQueue();
     };
@@ -49,6 +52,11 @@ function pumpQueue() {
     };
 
     img.src = src;
+    if (img.complete && img.naturalWidth > 0) {
+      img.dataset.loaded = "1";
+      img.classList.add("cover-loaded");
+      finish();
+    }
   }
 }
 
@@ -83,13 +91,15 @@ export function observeLazyCovers(container) {
   if (!container) return;
   const imgs = container.querySelectorAll("img[data-src]");
   const obs = getObserver();
+  let eagerRemaining = 6;
   for (const img of imgs) {
     if (img.dataset.loaded === "1") continue;
-    if (obs) {
-      obs.observe(img);
-    } else {
+    if (eagerRemaining > 0 || !obs) {
+      eagerRemaining--;
       queue.push(img);
+    } else {
+      obs.observe(img);
     }
   }
-  if (!obs) pumpQueue();
+  pumpQueue();
 }

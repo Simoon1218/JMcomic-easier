@@ -553,7 +553,7 @@ function renderSearchHistory() {
       .slice(0, 8)
       .map(
         (q) =>
-          `<button class="search-history-chip" type="button" data-search-history="${escapeHtml(q)}">🕒 ${escapeHtml(q)}</button>`
+          `<button class="search-history-chip" type="button" data-search-history="${escapeHtml(q)}">${escapeHtml(q)}</button>`
       )
       .join("") +
     `<button class="search-history-chip" type="button" id="clearSearchHistoryBtn" title="清空搜索历史">清空</button>`;
@@ -729,7 +729,7 @@ function renderComicCardGrid(container, items) {
           <div class="comic-cover-wrap">
             <img data-src="${escapeHtml(item.cover_url)}" alt="${escapeHtml(item.title)}" />
             <span class="comic-id-badge">JM${escapeHtml(item.id)}</span>
-            ${isBlocked ? `<div class="blacklist-mask-badge">🚫 已屏蔽<span>${escapeHtml(hits.slice(0, 2).join(" / "))}</span></div>` : ""}
+            ${isBlocked ? `<div class="blacklist-mask-badge">已屏蔽<span>${escapeHtml(hits.slice(0, 2).join(" / "))}</span></div>` : ""}
           </div>
           <div class="comic-card-body">
             <div class="comic-card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
@@ -1063,7 +1063,7 @@ function recordCurrentPageProgress(pageNumber) {
 function updateBookmarkBtnLabel() {
   if (!els.readerBookmarkPageBtn || !state.currentPhoto) return;
   const marked = isPageBookmarked(state.currentPhoto.photo_id, state.currentVisiblePage);
-  els.readerBookmarkPageBtn.textContent = marked ? "🔖 已收藏本页" : "🔖 收藏当前页";
+  els.readerBookmarkPageBtn.textContent = marked ? "已收藏本页" : "收藏当前页";
   els.readerBookmarkPageBtn.classList.toggle("btn-primary", marked);
   els.readerBookmarkPageBtn.classList.toggle("btn-ghost", !marked);
 }
@@ -1501,7 +1501,7 @@ function closeFeatureModal() {
 
 async function openBlindBox() {
   openFeatureModal(
-    "🎲 今日随机盲盒",
+    "今日随机盲盒",
     `<div class="blindbox-stage"><div class="spinner"></div><p class="muted">正在从热门书库抽取一本...</p></div>`
   );
   try {
@@ -1527,7 +1527,7 @@ async function openBlindBox() {
         ${tagsHtml ? `<div class="tag-list" style="justify-content:center">${tagsHtml}</div>` : ""}
         <div class="blindbox-actions">
           <button class="btn btn-primary" type="button" id="blindboxOpenBtn" data-album-id="${escapeHtml(pick.id)}">立即开看</button>
-          <button class="btn btn-secondary" type="button" id="blindboxRerollBtn">🎲 再抽一本</button>
+          <button class="btn btn-secondary" type="button" id="blindboxRerollBtn">再抽一本</button>
         </div>
       </div>
     `;
@@ -1568,7 +1568,7 @@ function renderTagBuilderModal() {
     .join("");
 
   openFeatureModal(
-    "🏷️ XP 标签组合器",
+    "标签组合检索",
     `
       <p class="muted" style="margin:0 0 10px;font-size:13px">点击标签循环切换：<strong>未选 → 必须包含 (+) → 排除 (-)</strong></p>
       <div class="tag-builder-preview">
@@ -1639,7 +1639,7 @@ function openTasteReport() {
     : `<p class="muted" style="text-align:center">多浏览或收藏几本漫画后，这里就会自动生成你的专属 XP 成分分析哦～</p>`;
 
   openFeatureModal(
-    "📊 Rinseki 口味成分报告",
+    "阅读口味报告",
     `
       <div class="taste-badge-card">
         <div class="muted" style="font-size:12px">你的专属阅读称号</div>
@@ -1685,7 +1685,7 @@ function openBookmarksModal() {
           .join("")}
       </div>`
     : `<p class="muted" style="text-align:center;margin:16px 0">还没有收藏单页书签。阅读时点击顶部页码胶囊 →「🔖 收藏当前页」即可记录精彩画面。</p>`;
-  openFeatureModal("🔖 我的单页书签", bodyHtml);
+  openFeatureModal("单页书签", bodyHtml);
 }
 
 const SUGGESTED_BLACKLIST = ["重口", "獵奇", "NTR", "血腥", "扶他", "獸交", "排泄", "BL"];
@@ -1707,7 +1707,7 @@ function openBlacklistModal() {
     .join("");
 
   openFeatureModal(
-    "🚫 全局标签屏蔽词",
+    "全局标签屏蔽词",
     `
       <p class="muted" style="margin:0 0 12px;font-size:13px">包含屏蔽词的作品在排行榜与搜索结果中会自动打码模糊（仅保存在本地）。</p>
       <div class="tag-builder-custom">
