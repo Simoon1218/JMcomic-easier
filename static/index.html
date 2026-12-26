@@ -10,10 +10,10 @@
   <meta name="apple-mobile-web-app-title" content="Rinseki的本子站" />
   <title>Rinseki的本子站</title>
   <link rel="manifest" href="/static/manifest.json" />
-  <link rel="icon" type="image/jpeg" href="/static/icon.jpg" />
-  <link rel="apple-touch-icon" href="/static/icon.jpg" />
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
-  <script type="module" src="/static/app.js?v=8" defer></script>
+  <link rel="icon" type="image/jpeg" href="/static/icon-192.jpg" />
+  <link rel="apple-touch-icon" href="/static/icon-192.jpg" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <script type="module" src="/static/app.js?v=9" defer></script>
 </head>
 <body>
   <!-- Subtle Ambient Background Glow -->
@@ -23,7 +23,7 @@
   <div id="authGate" class="auth-gate hidden">
     <div class="auth-card">
       <div class="auth-avatar-wrap">
-        <img src="/static/icon.jpg" alt="Rinseki的本子站" class="auth-avatar" />
+        <img src="/static/icon-192.jpg" alt="Rinseki的本子站" class="auth-avatar" />
       </div>
       <h1>Rinseki的本子站</h1>
       <p class="muted">此站点已启用私密口令保护，请输入访问口令进入。</p>
@@ -57,7 +57,7 @@
     <header class="topbar" id="mainTopbar">
       <div class="topbar-inner">
         <button class="brand" id="brandHomeBtn" type="button" title="返回首页">
-          <img src="/static/icon.jpg" alt="Rinseki的本子站" class="brand-avatar" />
+          <img src="/static/icon-192.jpg" alt="Rinseki的本子站" class="brand-avatar" />
           <span class="brand-title">Rinseki<span class="brand-accent">的本子站</span></span>
         </button>
 
@@ -147,10 +147,13 @@
               <button type="submit" class="btn btn-primary">立即查找</button>
             </div>
           </form>
+          <div id="searchHistoryRow" class="search-history-row hidden"></div>
           <div class="hero-hints">
             <button id="openBlindBoxBtn" class="fun-pill" type="button">🎲 今日盲盒</button>
             <button id="openTagBuilderBtn" class="fun-pill" type="button">🏷️ XP 标签组合</button>
             <button id="openTasteReportBtn" class="fun-pill" type="button">📊 口味成分报告</button>
+            <button id="openBookmarksBtn" class="fun-pill" type="button">🔖 单页书签</button>
+            <button id="openBlacklistBtn" class="fun-pill" type="button">🚫 屏蔽词</button>
           </div>
         </div>
 
@@ -162,15 +165,21 @@
                 <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
               </svg>
               <h2>我的收藏</h2>
+              <div class="shelf-filters" id="favFilterTabs">
+                <button class="tab-btn active" type="button" data-fav-filter="all">全部</button>
+                <button class="tab-btn" type="button" data-fav-filter="reading">阅读中</button>
+                <button class="tab-btn" type="button" data-fav-filter="unread">未读</button>
+              </div>
             </div>
             <div class="section-actions">
               <span id="favoritesCount" class="meta-pill">0 本</span>
+              <button id="toggleShelfLayoutBtn" class="btn btn-ghost btn-xs" type="button" title="切换横向紧凑书架或网格展开">展开全部</button>
               <button id="exportBackupBtn" class="btn btn-ghost btn-xs" type="button" title="导出收藏与阅读进度备份">导出备份</button>
               <button id="importBackupBtn" class="btn btn-ghost btn-xs" type="button" title="从 JSON 文件恢复收藏与进度">导入恢复</button>
               <input id="importBackupInput" type="file" accept=".json,application/json" class="hidden" />
             </div>
           </div>
-          <div id="favoritesGrid" class="comic-grid"></div>
+          <div id="favoritesGrid" class="comic-grid comic-shelf-row"></div>
         </div>
 
         <!-- History -->
@@ -307,7 +316,11 @@
           <div class="drawer-actions">
             <button id="autoScrollBtn" class="btn btn-secondary btn-xs" type="button">自动滚动：关</button>
             <button id="autoScrollSpeedBtn" class="btn btn-ghost btn-xs" type="button">速度：中</button>
+            <button id="readerSeamlessBtn" class="btn btn-ghost btn-xs" type="button">无接缝：关</button>
+            <button id="readerFitBtn" class="btn btn-ghost btn-xs" type="button">适应：宽度</button>
             <button id="readerRtlBtn" class="btn btn-ghost btn-xs hide-xs" type="button">双页：右→左</button>
+            <button id="readerBookmarkPageBtn" class="btn btn-ghost btn-xs" type="button">🔖 收藏当前页</button>
+            <button id="readerSavePageBtn" class="btn btn-ghost btn-xs" type="button">💾 保存当前页</button>
             <button id="readerFullscreenBtn" class="btn btn-ghost btn-xs" type="button">全屏阅读</button>
             <button id="readerDownloadPdfBtn" class="btn btn-secondary btn-xs" type="button">本话 PDF</button>
           </div>
@@ -364,7 +377,10 @@
         <span class="download-pulse"></span>
         <strong id="downloadTitle">准备下载...</strong>
       </div>
-      <button id="cancelDownloadBtn" class="btn btn-ghost btn-xs" type="button">取消</button>
+      <div class="download-dock-btns">
+        <button id="retryDownloadBtn" class="btn btn-primary btn-xs hidden" type="button">重试失败页</button>
+        <button id="cancelDownloadBtn" class="btn btn-ghost btn-xs" type="button">取消</button>
+      </div>
     </div>
     <div class="progress-bar-track">
       <div id="downloadProgressBar" class="progress-bar-fill" style="width: 0%"></div>

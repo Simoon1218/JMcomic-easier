@@ -1,17 +1,26 @@
-import { createZipBlob } from "./zip.js";
-import { createPdfBlob } from "./pdf.js";
-
-const STORAGE_KEYS = {
-  THEME: "jm_theme",
-  SKIN: "jm_skin",
-  HISTORY: "jm_history_v1",
-  FAVORITES: "jm_favorites_v1",
-  PROGRESS: "jm_read_progress_v1",
-  READER_MODE: "jm_reader_mode",
-  READER_WIDTH: "jm_reader_width",
-  READER_BRIGHTNESS: "jm_reader_brightness",
-  READER_RTL: "jm_reader_rtl",
-};
+import {
+  STORAGE_KEYS,
+  loadFavorites,
+  saveFavorites,
+  loadAllProgress,
+  getAlbumProgress,
+  saveReadProgress,
+  loadHistory,
+  saveHistory,
+  loadSearchHistory,
+  addSearchHistory,
+  clearSearchHistory,
+  loadBlacklist,
+  saveBlacklist,
+  itemMatchesBlacklist,
+  loadPageBookmarks,
+  togglePageBookmark,
+  isPageBookmarked,
+  buildBackupPayload,
+  mergeBackupPayload,
+} from "./storage.js";
+import { observeLazyCovers } from "./cover-queue.js";
+import { createDownloader, guessExtensionFromBlob, triggerBlobDownload } from "./download.js";
 
 const state = {
   deviceType: "desktop", // mobile | tablet | desktop
@@ -20,11 +29,16 @@ const state = {
   authenticated: false,
   currentView: "home", // home | album | reader
   lastSearch: null, // { query, page, mode, orderBy }
+  lastDiscoverItems: [],
+  lastSearchData: null,
   discoverTab: "week",
   discoverPage: 1,
   discoverLoaded: false,
+  favFilter: "all", // all | reading | unread
+  shelfExpanded: false,
   currentAlbum: null,
   currentPhoto: null,
+  currentVisiblePage: 1,
   chapterDescending: false,
   batchMode: false,
   selectedChapters: new Set(),
@@ -32,12 +46,12 @@ const state = {
   readerWidth: Number(localStorage.getItem(STORAGE_KEYS.READER_WIDTH) || "80"),
   readerBrightness: Number(localStorage.getItem(STORAGE_KEYS.READER_BRIGHTNESS) || "100"),
   readerRtl: localStorage.getItem(STORAGE_KEYS.READER_RTL) !== "false",
+  readerSeamless: localStorage.getItem(STORAGE_KEYS.READER_SEAMLESS) === "true",
+  readerFit: localStorage.getItem(STORAGE_KEYS.READER_FIT) || "width", // width | height
   autoScrollActive: false,
   autoScrollSpeedIdx: 1, // 0: slow, 1: medium, 2: fast
   autoScrollRaf: null,
   singlePageIndex: 0,
-  downloadController: null,
-  downloading: false,
   pageObserver: null,
   suppressHashEvent: false,
 };
@@ -64,6 +78,9 @@ const els = {
   openBlindBoxBtn: $("openBlindBoxBtn"),
   openTagBuilderBtn: $("openTagBuilderBtn"),
   openTasteReportBtn: $("openTasteReportBtn"),
+  openBookmarksBtn: $("openBookmarksBtn"),
+  openBlacklistBtn: $("openBlacklistBtn"),
+  searchHistoryRow: $("searchHistoryRow"),
   featureModal: $("featureModal"),
   featureModalTitle: $("featureModalTitle"),
   featureModalBody: $("featureModalBody"),
@@ -75,6 +92,8 @@ const els = {
   heroSearchForm: $("heroSearchForm"),
   heroSearchInput: $("heroSearchInput"),
   favoritesSection: $("favoritesSection"),
+  favFilterTabs: $("favFilterTabs"),
+  toggleShelfLayoutBtn: $("toggleShelfLayoutBtn"),
   favoritesCount: $("favoritesCount"),
   favoritesGrid: $("favoritesGrid"),
   exportBackupBtn: $("exportBackupBtn"),
@@ -117,7 +136,11 @@ const els = {
   readerBrightnessVal: $("readerBrightnessVal"),
   autoScrollBtn: $("autoScrollBtn"),
   autoScrollSpeedBtn: $("autoScrollSpeedBtn"),
+  readerSeamlessBtn: $("readerSeamlessBtn"),
+  readerFitBtn: $("readerFitBtn"),
   readerRtlBtn: $("readerRtlBtn"),
+  readerBookmarkPageBtn: $("readerBookmarkPageBtn"),
+  readerSavePageBtn: $("readerSavePageBtn"),
   readerFullscreenBtn: $("readerFullscreenBtn"),
   readerDownloadPdfBtn: $("readerDownloadPdfBtn"),
   readerCanvas: $("readerCanvas"),
@@ -133,6 +156,7 @@ const els = {
 
   downloadDock: $("downloadDock"),
   downloadTitle: $("downloadTitle"),
+  retryDownloadBtn: $("retryDownloadBtn"),
   cancelDownloadBtn: $("cancelDownloadBtn"),
   downloadProgressBar: $("downloadProgressBar"),
   downloadStatusText: $("downloadStatusText"),
@@ -206,21 +230,57 @@ function showAlert(message) {
 }
 
 async function apiFetch(url, options = {}) {
-  const resp = await fetch(url, {
-    credentials: "same-origin",
-    ...options,
-  });
-  if (resp.status === 401) {
-    state.authenticated = false;
-    showAuthGate();
-    const errData = await resp.json().catch(() => ({}));
-    throw new Error(errData.detail || "会话已过期，请重新输入访问口令");
+  let wakeNotified = false;
+  const wakeTimer = setTimeout(() => {
+    wakeNotified = true;
+    const msg = "服务器正在从休眠中唤醒（约需 30~60 秒），请稍候...";
+    if (!els.loadingOverlay.classList.contains("hidden")) {
+      els.loadingText.textContent = msg;
+    } else {
+      showToast(msg);
+    }
+  }, 4000);
+
+  try {
+    let lastErr;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const resp = await fetch(url, {
+          credentials: "same-origin",
+          ...options,
+        });
+        if (resp.status === 401) {
+          state.authenticated = false;
+          showAuthGate();
+          const errData = await resp.json().catch(() => ({}));
+          throw new Error(errData.detail || "会话已过期，请重新输入访问口令");
+        }
+        if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt === 0) {
+          if (!wakeNotified) {
+            wakeNotified = true;
+            els.loadingText.textContent = "服务器正在唤醒或繁忙，自动重试中...";
+          }
+          await new Promise((r) => setTimeout(r, 2500));
+          continue;
+        }
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          throw new Error(errData.detail || `请求失败 (${resp.status})`);
+        }
+        return await resp.json();
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0 && err instanceof TypeError) {
+          await new Promise((r) => setTimeout(r, 2500));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  } finally {
+    clearTimeout(wakeTimer);
   }
-  if (!resp.ok) {
-    const errData = await resp.json().catch(() => ({}));
-    throw new Error(errData.detail || `请求失败 (${resp.status})`);
-  }
-  return resp.json();
 }
 
 // ---------------- Hash Router ----------------
@@ -350,18 +410,12 @@ function applyBrightness(val) {
 // ---------------- Backup & Restore ----------------
 
 function exportBackup() {
-  const payload = {
-    version: 1,
-    exportedAt: new Date().toISOString(),
-    favorites: loadFavorites(),
-    progress: loadAllProgress(),
-    history: loadHistory(),
-  };
+  const payload = buildBackupPayload();
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   const d = new Date();
   const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
   triggerBlobDownload(blob, `rinseki-backup-${stamp}.json`);
-  showToast("已导出收藏与阅读进度备份");
+  showToast("已导出收藏、进度、书签与屏蔽词备份");
 }
 
 async function importBackupFile(file) {
@@ -369,37 +423,10 @@ async function importBackupFile(file) {
   try {
     const text = await file.text();
     const data = JSON.parse(text);
-    if (!data || typeof data !== "object") throw new Error("无效的备份文件");
-
-    if (Array.isArray(data.favorites)) {
-      const existing = loadFavorites();
-      const map = new Map(existing.map((i) => [String(i.id), i]));
-      for (const item of data.favorites) {
-        if (item?.id && !map.has(String(item.id))) {
-          map.set(String(item.id), item);
-        }
-      }
-      localStorage.setItem(STORAGE_KEYS.FAVORITES, JSON.stringify([...map.values()].slice(0, 200)));
-      renderFavorites();
-    }
-
-    if (data.progress && typeof data.progress === "object") {
-      const merged = { ...loadAllProgress(), ...data.progress };
-      localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(merged));
-    }
-
-    if (Array.isArray(data.history)) {
-      const existing = loadHistory();
-      const map = new Map(existing.map((i) => [String(i.id), i]));
-      for (const item of data.history) {
-        if (item?.id && !map.has(String(item.id))) {
-          map.set(String(item.id), item);
-        }
-      }
-      localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify([...map.values()].slice(0, 24)));
-      renderHistory();
-    }
-
+    mergeBackupPayload(data);
+    renderFavorites();
+    renderHistory();
+    renderSearchHistory();
     showToast("备份导入成功，已合并收藏与进度");
   } catch (err) {
     showAlert(`导入备份失败：${err.message}`);
@@ -407,15 +434,6 @@ async function importBackupFile(file) {
 }
 
 // ---------------- Favorites & Progress & History ----------------
-
-function loadFavorites() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEYS.FAVORITES) || "[]");
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
 
 function isFavorite(albumId) {
   return loadFavorites().some((item) => String(item.id) === String(albumId));
@@ -439,17 +457,17 @@ function toggleFavorite(album) {
         ts: Date.now(),
       },
       ...list,
-    ].slice(0, 100);
+    ];
     showToast("已加入我的收藏");
   }
-  localStorage.setItem(STORAGE_KEYS.FAVORITES, JSON.stringify(next));
+  saveFavorites(next);
   renderFavorites();
   return !exists;
 }
 
 function removeFavoriteById(albumId) {
   const next = loadFavorites().filter((item) => String(item.id) !== String(albumId));
-  localStorage.setItem(STORAGE_KEYS.FAVORITES, JSON.stringify(next));
+  saveFavorites(next);
   renderFavorites();
   showToast("已移出收藏");
 }
@@ -462,62 +480,50 @@ function renderFavorites() {
     return;
   }
   els.favoritesSection.classList.remove("hidden");
-  els.favoritesCount.textContent = `${list.length} 本`;
-  els.favoritesGrid.innerHTML = list
-    .map(
-      (item) => `
+  const allProgress = loadAllProgress();
+
+  const filtered = list.filter((item) => {
+    const prog = allProgress[String(item.id)];
+    if (state.favFilter === "reading") return Boolean(prog && prog.pageNumber > 0);
+    if (state.favFilter === "unread") return !prog;
+    return true;
+  });
+
+  els.favoritesCount.textContent =
+    state.favFilter === "all" ? `${list.length} 本` : `${filtered.length} / ${list.length} 本`;
+  els.favoritesGrid.classList.toggle("comic-shelf-row", !state.shelfExpanded);
+  if (els.toggleShelfLayoutBtn) {
+    els.toggleShelfLayoutBtn.textContent = state.shelfExpanded ? "紧凑书架" : "展开全部";
+  }
+
+  if (!filtered.length) {
+    els.favoritesGrid.innerHTML = `<p class="muted" style="margin:6px 0">当前筛选条件下暂无收藏。</p>`;
+    return;
+  }
+
+  els.favoritesGrid.innerHTML = filtered
+    .map((item) => {
+      const prog = allProgress[String(item.id)];
+      const progBadge = prog
+        ? `<span class="comic-progress-badge">第${prog.chapterIndex || 1}话 · P${prog.pageNumber}</span>`
+        : "";
+      const coverSrc = escapeHtml(item.cover_url || `/api/cover/${item.id}`);
+      return `
       <article class="comic-card" data-album-id="${escapeHtml(item.id)}">
         <div class="comic-cover-wrap">
-          <img src="${escapeHtml(item.cover_url || `/api/cover/${item.id}`)}" alt="${escapeHtml(item.title)}" loading="lazy" />
+          <img data-src="${coverSrc}" alt="${escapeHtml(item.title)}" />
           <span class="comic-id-badge">JM${escapeHtml(item.id)}</span>
+          ${progBadge}
           <button class="comic-card-fav-remove" type="button" data-remove-fav="${escapeHtml(item.id)}" title="取消收藏">×</button>
         </div>
         <div class="comic-card-body">
           <div class="comic-card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
         </div>
       </article>
-    `
-    )
+    `;
+    })
     .join("");
-}
-
-function loadAllProgress() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEYS.PROGRESS) || "{}");
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function getAlbumProgress(albumId) {
-  if (!albumId) return null;
-  return loadAllProgress()[String(albumId)] || null;
-}
-
-function saveReadProgress(albumId, photoId, chapterIndex, pageNumber) {
-  if (!albumId || !photoId) return;
-  const all = loadAllProgress();
-  all[String(albumId)] = {
-    photoId: String(photoId),
-    chapterIndex: Number(chapterIndex) || 1,
-    pageNumber: Math.max(1, Number(pageNumber) || 1),
-    ts: Date.now(),
-  };
-  // Keep latest 120 albums
-  const entries = Object.entries(all)
-    .sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0))
-    .slice(0, 120);
-  localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(Object.fromEntries(entries)));
-}
-
-function loadHistory() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEYS.HISTORY) || "[]");
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  observeLazyCovers(els.favoritesGrid);
 }
 
 function saveToHistory(album) {
@@ -529,8 +535,28 @@ function saveToHistory(album) {
     tags: Array.isArray(album.tags) ? album.tags.slice(0, 12) : [],
     ts: Date.now(),
   });
-  localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(list.slice(0, 24)));
+  saveHistory(list);
   renderHistory();
+}
+
+function renderSearchHistory() {
+  if (!els.searchHistoryRow) return;
+  const list = loadSearchHistory();
+  if (!list.length) {
+    els.searchHistoryRow.classList.add("hidden");
+    els.searchHistoryRow.innerHTML = "";
+    return;
+  }
+  els.searchHistoryRow.classList.remove("hidden");
+  els.searchHistoryRow.innerHTML =
+    list
+      .slice(0, 8)
+      .map(
+        (q) =>
+          `<button class="search-history-chip" type="button" data-search-history="${escapeHtml(q)}">🕒 ${escapeHtml(q)}</button>`
+      )
+      .join("") +
+    `<button class="search-history-chip" type="button" id="clearSearchHistoryBtn" title="清空搜索历史">清空</button>`;
 }
 
 function renderHistory() {
@@ -628,6 +654,9 @@ function disconnectPageObserver() {
 function switchView(name) {
   const isReader = name === "reader";
   document.body.classList.toggle("in-reader", isReader);
+  if (name !== "home") {
+    document.body.classList.remove("home-hero-visible");
+  }
   if (!isReader) {
     stopAutoScroll();
     document.body.classList.remove("immersive-reader");
@@ -643,6 +672,7 @@ function switchView(name) {
     els.scrollProgressBar.style.width = "0%";
   }
   window.scrollTo({ top: 0, behavior: "instant" });
+  if (name === "home") updateHeroVisibility();
 }
 
 // ---------------- Discover / Rankings ----------------
@@ -658,7 +688,8 @@ async function loadDiscover(tab = "week", page = 1) {
     const params = new URLSearchParams({ tab, page: String(page) });
     const data = await apiFetch(`/api/discover?${params.toString()}`);
     state.discoverLoaded = true;
-    renderComicCardGrid(els.discoverGrid, data.items);
+    state.lastDiscoverItems = data.items || [];
+    renderComicCardGrid(els.discoverGrid, state.lastDiscoverItems);
 
     if (data.page_count > 1) {
       els.discoverPagination.classList.remove("hidden");
@@ -680,8 +711,11 @@ function renderComicCardGrid(container, items) {
     container.innerHTML = `<p class="muted">暂无漫画内容。</p>`;
     return;
   }
+  const blacklist = loadBlacklist();
   container.innerHTML = items
     .map((item) => {
+      const hits = itemMatchesBlacklist(item, blacklist);
+      const isBlocked = hits.length > 0;
       const tagsHtml = (item.tags || [])
         .slice(0, 4)
         .map(
@@ -691,10 +725,11 @@ function renderComicCardGrid(container, items) {
         .join("");
 
       return `
-        <article class="comic-card" data-album-id="${escapeHtml(item.id)}">
+        <article class="comic-card${isBlocked ? " is-blacklisted" : ""}" data-album-id="${escapeHtml(item.id)}">
           <div class="comic-cover-wrap">
-            <img src="${escapeHtml(item.cover_url)}" alt="${escapeHtml(item.title)}" loading="lazy" />
+            <img data-src="${escapeHtml(item.cover_url)}" alt="${escapeHtml(item.title)}" />
             <span class="comic-id-badge">JM${escapeHtml(item.id)}</span>
+            ${isBlocked ? `<div class="blacklist-mask-badge">🚫 已屏蔽<span>${escapeHtml(hits.slice(0, 2).join(" / "))}</span></div>` : ""}
           </div>
           <div class="comic-card-body">
             <div class="comic-card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
@@ -704,6 +739,7 @@ function renderComicCardGrid(container, items) {
       `;
     })
     .join("");
+  observeLazyCovers(container);
 }
 
 // ---------------- Search ----------------
@@ -713,6 +749,8 @@ async function performSearch(query, page = 1, mode = "auto", { updateHash = true
   if (!q) return;
   const sortOrder = orderBy || els.searchOrderSelect?.value || "mr";
 
+  addSearchHistory(q);
+  renderSearchHistory();
   showAlert("");
   els.searchInput.value = q;
   els.heroSearchInput.value = q;
@@ -728,6 +766,7 @@ async function performSearch(query, page = 1, mode = "auto", { updateHash = true
     }
 
     state.lastSearch = { query: q, page: data.page, mode, orderBy: sortOrder };
+    state.lastSearchData = data;
     if (els.searchOrderSelect) els.searchOrderSelect.value = sortOrder;
     if (updateHash) {
       const hParams = new URLSearchParams({ q, p: String(data.page), mode, order_by: sortOrder });
@@ -878,7 +917,7 @@ function renderAlbumDetail(album) {
               (item) => `
             <article class="comic-card" data-album-id="${escapeHtml(item.id)}">
               <div class="comic-cover-wrap">
-                <img src="${escapeHtml(item.cover_url)}" alt="${escapeHtml(item.title)}" loading="lazy" />
+                <img data-src="${escapeHtml(item.cover_url)}" alt="${escapeHtml(item.title)}" />
                 <span class="comic-id-badge">JM${escapeHtml(item.id)}</span>
               </div>
               <div class="comic-card-body">
@@ -959,6 +998,7 @@ function renderAlbumDetail(album) {
 
     ${relatedHtml}
   `;
+  observeLazyCovers(els.albumDetailContainer);
 }
 
 // ---------------- Reader ----------------
@@ -980,6 +1020,7 @@ async function openReader(photoId, { startPage = 1, updateHash = true } = {}) {
     renderReaderToolbar();
     renderReaderPages(startPage);
     switchView("reader");
+    showFirstTimeReaderHint();
 
     // In scroll mode, jump smoothly to resumed page if > 1
     if (state.readerMode === "scroll" && startPage > 1) {
@@ -1006,9 +1047,35 @@ function getCurrentChapterIdx() {
 
 function recordCurrentPageProgress(pageNumber) {
   if (!state.currentPhoto) return;
+  state.currentVisiblePage = Math.max(1, Number(pageNumber) || 1);
   const albumId = state.currentAlbum?.id || state.currentPhoto.album_id;
   const chIdx = getCurrentChapterIdx();
-  saveReadProgress(albumId, state.currentPhoto.photo_id, chIdx >= 0 ? chIdx + 1 : 1, pageNumber);
+  saveReadProgress(
+    albumId,
+    state.currentPhoto.photo_id,
+    chIdx >= 0 ? chIdx + 1 : 1,
+    state.currentVisiblePage,
+    state.currentPhoto.page_count || 0
+  );
+  updateBookmarkBtnLabel();
+}
+
+function updateBookmarkBtnLabel() {
+  if (!els.readerBookmarkPageBtn || !state.currentPhoto) return;
+  const marked = isPageBookmarked(state.currentPhoto.photo_id, state.currentVisiblePage);
+  els.readerBookmarkPageBtn.textContent = marked ? "🔖 已收藏本页" : "🔖 收藏当前页";
+  els.readerBookmarkPageBtn.classList.toggle("btn-primary", marked);
+  els.readerBookmarkPageBtn.classList.toggle("btn-ghost", !marked);
+}
+
+function showFirstTimeReaderHint() {
+  if (localStorage.getItem(STORAGE_KEYS.READER_HINT_SEEN) === "1") return;
+  localStorage.setItem(STORAGE_KEYS.READER_HINT_SEEN, "1");
+  const msg =
+    state.readerMode === "scroll"
+      ? "小提示：轻点图片可隐藏/显示工具栏，双击可放大"
+      : "小提示：点左/右侧翻页，双击图片可放大，点击顶部页码展开更多设置";
+  showToast(msg);
 }
 
 function stopAutoScroll() {
@@ -1100,6 +1167,16 @@ function renderReaderToolbar() {
   if (els.modeDoubleBtn) els.modeDoubleBtn.classList.toggle("active", state.readerMode === "double");
   els.singlePageControls.classList.toggle("hidden", state.readerMode === "scroll");
   if (els.readerRtlBtn) els.readerRtlBtn.textContent = state.readerRtl ? "双页：右→左" : "双页：左→右";
+  if (els.readerSeamlessBtn) {
+    els.readerSeamlessBtn.textContent = state.readerSeamless ? "无接缝：开" : "无接缝：关";
+    els.readerSeamlessBtn.classList.toggle("hidden", state.readerMode !== "scroll");
+  }
+  if (els.readerFitBtn) {
+    els.readerFitBtn.textContent = state.readerFit === "height" ? "适应：高度" : "适应：宽度";
+    els.readerFitBtn.classList.toggle("hidden", state.readerMode === "scroll");
+  }
+  els.readerCanvas.classList.toggle("seamless", state.readerMode === "scroll" && state.readerSeamless);
+  els.readerCanvas.classList.toggle("fit-height", state.readerMode !== "scroll" && state.readerFit === "height");
 
   els.readerWidthSlider.value = String(state.readerWidth);
   if (state.deviceType !== "mobile") {
@@ -1150,20 +1227,55 @@ function createPageBox(page, total, isSingleMode) {
     box.appendChild(fb);
   };
 
+  let lastTapTs = 0;
+  let clickTimer = null;
+
+  const toggleZoom = () => {
+    box.classList.toggle("zoomed");
+  };
+
   if (isSingleMode) {
     box.onclick = (e) => {
+      const now = Date.now();
+      if (now - lastTapTs < 280) {
+        lastTapTs = 0;
+        if (clickTimer) clearTimeout(clickTimer);
+        toggleZoom();
+        return;
+      }
+      lastTapTs = now;
+      if (box.classList.contains("zoomed")) return;
       const rect = box.getBoundingClientRect();
       const clickX = e.clientX - rect.left;
-      if (clickX < rect.width * 0.35) {
-        gotoSinglePage(state.singlePageIndex - 1);
-      } else {
-        gotoSinglePage(state.singlePageIndex + 1);
+      const isLeft = clickX < rect.width * 0.38;
+      const isRight = clickX > rect.width * 0.62;
+      if (!isLeft && !isRight) {
+        clickTimer = setTimeout(() => {
+          document.body.classList.toggle("immersive-reader");
+        }, 230);
+        return;
       }
+      const step = state.readerMode === "double" ? 2 : 1;
+      const rtl = state.readerMode === "double" && state.readerRtl;
+      const delta = isLeft ? (rtl ? step : -step) : rtl ? -step : step;
+      clickTimer = setTimeout(() => {
+        gotoSinglePage(state.singlePageIndex + delta);
+      }, 180);
     };
   } else {
-    // Tap image in scroll mode to toggle distraction-free immersive toolbar
+    // Single tap toggles immersive toolbar; double tap toggles zoom
     box.onclick = () => {
-      document.body.classList.toggle("immersive-reader");
+      const now = Date.now();
+      if (now - lastTapTs < 280) {
+        lastTapTs = 0;
+        if (clickTimer) clearTimeout(clickTimer);
+        toggleZoom();
+        return;
+      }
+      lastTapTs = now;
+      clickTimer = setTimeout(() => {
+        document.body.classList.toggle("immersive-reader");
+      }, 230);
     };
   }
 
@@ -1284,10 +1396,11 @@ function gotoSinglePage(index) {
   renderSinglePage();
 }
 
-// ---------------- Browser-side Zero-Dep ZIP Downloader ----------------
+// ---------------- Browser-side Zero-Dep ZIP & PDF Downloader ----------------
 
-function updateDownloadDock({ visible = true, title, status, percent }) {
+function updateDownloadDock({ visible = true, title, status, percent, showRetry }) {
   els.downloadDock.classList.toggle("hidden", !visible);
+  document.body.classList.toggle("has-download-dock", Boolean(visible));
   if (title !== undefined) els.downloadTitle.textContent = title;
   if (status !== undefined) els.downloadStatusText.textContent = status;
   if (percent !== undefined) {
@@ -1295,174 +1408,29 @@ function updateDownloadDock({ visible = true, title, status, percent }) {
     els.downloadProgressBar.style.width = `${clamped}%`;
     els.downloadPercentText.textContent = `${clamped}%`;
   }
-}
-
-async function fetchBlobWithRetry(url, signal, retries = 2) {
-  let lastErr;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const resp = await fetch(url, { credentials: "same-origin", signal });
-      if (resp.status === 401) {
-        state.authenticated = false;
-        showAuthGate();
-        throw new Error("登录已失效，请重新验证口令");
-      }
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
-      return await resp.blob();
-    } catch (err) {
-      if (signal.aborted) throw err;
-      lastErr = err;
-      if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
-      }
-    }
+  if (showRetry !== undefined && els.retryDownloadBtn) {
+    els.retryDownloadBtn.classList.toggle("hidden", !showRetry);
   }
-  throw lastErr;
 }
 
-function guessExtensionFromBlob(blob) {
-  const type = (blob.type || "").toLowerCase();
-  if (type.includes("png")) return "png";
-  if (type.includes("webp")) return "webp";
-  if (type.includes("gif")) return "gif";
-  return "jpg";
-}
-
-function triggerBlobDownload(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
-}
+const downloader = createDownloader({
+  apiFetch,
+  sanitizeFilename,
+  onAuthExpired: () => {
+    state.authenticated = false;
+    showAuthGate();
+  },
+  showToast,
+  showAlert,
+  updateDock: updateDownloadDock,
+});
 
 async function runZipDownload(chaptersToFetch, zipFilename, label) {
-  if (state.downloading) {
-    showToast("已有正在进行的下载任务，请稍候");
-    return;
-  }
+  await downloader.downloadZip(chaptersToFetch, zipFilename, label);
+}
 
-  state.downloading = true;
-  const controller = new AbortController();
-  state.downloadController = controller;
-  const { signal } = controller;
-
-  updateDownloadDock({
-    visible: true,
-    title: label,
-    status: "正在获取章节清单...",
-    percent: 2,
-  });
-
-  try {
-    const tasks = [];
-    const multiChapter = chaptersToFetch.length > 1;
-    for (let cIdx = 0; cIdx < chaptersToFetch.length; cIdx++) {
-      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-      const ch = chaptersToFetch[cIdx];
-      updateDownloadDock({
-        status: `获取章节清单 (${cIdx + 1}/${chaptersToFetch.length})...`,
-      });
-      const photo = await apiFetch(`/api/photo/${encodeURIComponent(ch.photo_id)}`);
-      const folderName = multiChapter
-        ? `${String(cIdx + 1).padStart(2, "0")}_${sanitizeFilename(ch.title || photo.title, `ch${cIdx + 1}`)}`
-        : "";
-      for (const page of photo.pages) {
-        tasks.push({
-          url: page.url,
-          folderName,
-          pageNumber: page.number,
-        });
-      }
-    }
-
-    if (!tasks.length) {
-      throw new Error("未找到可下载的图片");
-    }
-
-    const entries = new Array(tasks.length);
-    const total = tasks.length;
-    let completed = 0;
-    let failed = 0;
-    let cursor = 0;
-
-    const worker = async () => {
-      while (cursor < total) {
-        if (signal.aborted) return;
-        const idx = cursor++;
-        const current = tasks[idx];
-        try {
-          const blob = await fetchBlobWithRetry(current.url, signal, 2);
-          const ext = guessExtensionFromBlob(blob);
-          const fileName = `${String(current.pageNumber).padStart(3, "0")}.${ext}`;
-          const targetPath = current.folderName ? `${current.folderName}/${fileName}` : fileName;
-          const bytes = new Uint8Array(await blob.arrayBuffer());
-          entries[idx] = { name: targetPath, data: bytes };
-        } catch (err) {
-          if (signal.aborted) return;
-          failed++;
-          console.error("Failed page:", current.url, err);
-        } finally {
-          completed++;
-          const pct = 5 + (completed / total) * 85;
-          updateDownloadDock({
-            status: `下载图片 ${completed}/${total}${failed ? `（失败 ${failed}）` : ""}`,
-            percent: pct,
-          });
-        }
-      }
-    };
-
-    const concurrency = Math.min(3, total);
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
-    if (signal.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
-
-    const validEntries = entries.filter(Boolean);
-    if (!validEntries.length) {
-      throw new Error("所有图片均下载失败，请稍后重试");
-    }
-
-    updateDownloadDock({
-      status: "正在浏览器中打包 ZIP...",
-      percent: 94,
-    });
-
-    const zipBlob = createZipBlob(validEntries);
-
-    if (signal.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
-
-    triggerBlobDownload(zipBlob, zipFilename);
-    updateDownloadDock({
-      status: failed ? `打包完成（有 ${failed} 页失败）` : "打包完成，已开始保存！",
-      percent: 100,
-    });
-    setTimeout(() => {
-      if (!state.downloading) {
-        updateDownloadDock({ visible: false });
-      }
-    }, 3500);
-  } catch (err) {
-    if (err?.name === "AbortError") {
-      updateDownloadDock({ status: "已取消下载", percent: 0 });
-      setTimeout(() => updateDownloadDock({ visible: false }), 1500);
-    } else {
-      showAlert(`ZIP 下载失败：${err.message || err}`);
-      updateDownloadDock({ visible: false });
-    }
-  } finally {
-    state.downloading = false;
-    state.downloadController = null;
-  }
+async function runPdfDownload(chaptersToFetch, pdfFilename, label) {
+  await downloader.downloadPdf(chaptersToFetch, pdfFilename, label);
 }
 
 async function downloadAlbumAsZip(album) {
@@ -1483,99 +1451,6 @@ async function downloadSingleChapterAsZip(photoId, chapterTitle) {
   );
 }
 
-async function runPdfDownload(chaptersToFetch, pdfFilename, label) {
-  if (state.downloading) {
-    showToast("已有正在进行的下载任务，请稍候");
-    return;
-  }
-
-  state.downloading = true;
-  const controller = new AbortController();
-  state.downloadController = controller;
-  const { signal } = controller;
-
-  updateDownloadDock({
-    visible: true,
-    title: label,
-    status: "正在获取章节清单...",
-    percent: 2,
-  });
-
-  try {
-    const tasks = [];
-    for (let cIdx = 0; cIdx < chaptersToFetch.length; cIdx++) {
-      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-      const ch = chaptersToFetch[cIdx];
-      updateDownloadDock({ status: `获取章节清单 (${cIdx + 1}/${chaptersToFetch.length})...` });
-      const photo = await apiFetch(`/api/photo/${encodeURIComponent(ch.photo_id)}`);
-      for (const page of photo.pages) {
-        tasks.push({ url: page.url });
-      }
-    }
-    if (!tasks.length) throw new Error("未找到可下载的图片");
-
-    const blobs = new Array(tasks.length);
-    const total = tasks.length;
-    let completed = 0;
-    let failed = 0;
-    let cursor = 0;
-
-    const worker = async () => {
-      while (cursor < total) {
-        if (signal.aborted) return;
-        const idx = cursor++;
-        try {
-          blobs[idx] = await fetchBlobWithRetry(tasks[idx].url, signal, 2);
-        } catch (err) {
-          if (signal.aborted) return;
-          failed++;
-        } finally {
-          completed++;
-          updateDownloadDock({
-            status: `下载图片 ${completed}/${total}${failed ? `（失败 ${failed}）` : ""}`,
-            percent: 5 + (completed / total) * 75,
-          });
-        }
-      }
-    };
-
-    await Promise.all(Array.from({ length: Math.min(3, total) }, () => worker()));
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-
-    const validBlobs = blobs.filter(Boolean);
-    if (!validBlobs.length) throw new Error("所有图片均下载失败，请稍后重试");
-
-    updateDownloadDock({ status: "正在浏览器中合成 PDF...", percent: 82 });
-    const pdfBlob = await createPdfBlob(validBlobs, (done, sum) => {
-      updateDownloadDock({
-        status: `正在合成 PDF (${done}/${sum})...`,
-        percent: 82 + (done / sum) * 16,
-      });
-    });
-
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-    triggerBlobDownload(pdfBlob, pdfFilename);
-    updateDownloadDock({
-      status: failed ? `PDF 完成（有 ${failed} 页失败）` : "PDF 合成完成，已开始保存！",
-      percent: 100,
-    });
-    setTimeout(() => {
-      if (!state.downloading) updateDownloadDock({ visible: false });
-    }, 3500);
-  } catch (err) {
-    if (err?.name === "AbortError") {
-      updateDownloadDock({ status: "已取消下载", percent: 0 });
-      setTimeout(() => updateDownloadDock({ visible: false }), 1500);
-    } else {
-      showAlert(`PDF 导出失败：${err.message || err}`);
-      updateDownloadDock({ visible: false });
-    }
-  } finally {
-    state.downloading = false;
-    state.downloadController = null;
-  }
-}
-
 async function downloadAlbumAsPdf(album) {
   if (!album?.chapters?.length) return;
   const filename = `[JM${album.id}] ${sanitizeFilename(album.title)}.pdf`;
@@ -1592,6 +1467,24 @@ async function downloadSingleChapterAsPdf(photoId, chapterTitle) {
     filename,
     `单话 PDF：${chapterTitle || photoId}`
   );
+}
+
+async function saveCurrentReaderPage() {
+  const photo = state.currentPhoto;
+  if (!photo?.pages?.length) return;
+  const idx = Math.max(0, Math.min(photo.pages.length - 1, state.currentVisiblePage - 1));
+  const page = photo.pages[idx];
+  try {
+    showToast(`正在保存第 ${page.number} 页...`);
+    const resp = await fetch(page.url, { credentials: "same-origin" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const blob = await resp.blob();
+    const ext = guessExtensionFromBlob(blob);
+    const albumId = state.currentAlbum?.id || photo.album_id;
+    triggerBlobDownload(blob, `JM${albumId}_${photo.photo_id}_P${String(page.number).padStart(3, "0")}.${ext}`);
+  } catch (err) {
+    showToast(`保存失败：${err.message}`);
+  }
 }
 
 // ---------------- Fun Features: Blind Box / Tag Builder / Taste Report ----------------
@@ -1772,6 +1665,80 @@ function openTasteReport() {
   );
 }
 
+function openBookmarksModal() {
+  const list = loadPageBookmarks();
+  const bodyHtml = list.length
+    ? `<div class="bookmark-list">
+        ${list
+          .map(
+            (b) => `
+          <div class="bookmark-item" data-bm-album="${escapeHtml(b.albumId)}" data-bm-photo="${escapeHtml(b.photoId)}" data-bm-page="${b.pageNumber}">
+            <img class="bookmark-thumb" src="${escapeHtml(b.url)}" alt="P${b.pageNumber}" loading="lazy" />
+            <div class="bookmark-info">
+              <div class="bookmark-title">${escapeHtml(b.albumTitle)}</div>
+              <div class="bookmark-meta">${escapeHtml(b.chapterTitle || `章节 ${b.photoId}`)} · 第 ${b.pageNumber} 页</div>
+            </div>
+            <button class="btn btn-ghost btn-xs" type="button" data-bm-remove="${escapeHtml(b.photoId)}:${b.pageNumber}" title="删除书签">✕</button>
+          </div>
+        `
+          )
+          .join("")}
+      </div>`
+    : `<p class="muted" style="text-align:center;margin:16px 0">还没有收藏单页书签。阅读时点击顶部页码胶囊 →「🔖 收藏当前页」即可记录精彩画面。</p>`;
+  openFeatureModal("🔖 我的单页书签", bodyHtml);
+}
+
+const SUGGESTED_BLACKLIST = ["重口", "獵奇", "NTR", "血腥", "扶他", "獸交", "排泄", "BL"];
+
+function openBlacklistModal() {
+  const current = loadBlacklist();
+  const currentSet = new Set(current);
+  const currentHtml = current.length
+    ? current
+        .map(
+          (tag) =>
+            `<button class="tb-chip exclude" type="button" data-bl-remove="${escapeHtml(tag)}" title="点击移除">✕ ${escapeHtml(tag)}</button>`
+        )
+        .join("")
+    : `<span class="muted" style="font-size:13px">暂未设置屏蔽词，所有作品均正常显示。</span>`;
+
+  const suggestHtml = SUGGESTED_BLACKLIST.filter((t) => !currentSet.has(t))
+    .map((tag) => `<button class="tb-chip" type="button" data-bl-add="${escapeHtml(tag)}">+ ${escapeHtml(tag)}</button>`)
+    .join("");
+
+  openFeatureModal(
+    "🚫 全局标签屏蔽词",
+    `
+      <p class="muted" style="margin:0 0 12px;font-size:13px">包含屏蔽词的作品在排行榜与搜索结果中会自动打码模糊（仅保存在本地）。</p>
+      <div class="tag-builder-custom">
+        <input id="blCustomInput" type="text" placeholder="输入要屏蔽的标签或关键词..." />
+        <button class="btn btn-secondary btn-sm" type="button" id="blAddBtn">添加屏蔽</button>
+      </div>
+      <div class="tag-builder-pool">${currentHtml}</div>
+      ${suggestHtml ? `<p class="muted" style="margin:6px 0 8px;font-size:12px">常见快捷添加：</p><div class="tag-builder-pool">${suggestHtml}</div>` : ""}
+    `
+  );
+}
+
+function refreshGridsForBlacklist() {
+  if (state.lastDiscoverItems?.length) {
+    renderComicCardGrid(els.discoverGrid, state.lastDiscoverItems);
+  }
+  if (state.lastSearchData?.items?.length) {
+    renderComicCardGrid(els.searchResultsGrid, state.lastSearchData.items);
+  }
+}
+
+function updateHeroVisibility() {
+  if (state.currentView !== "home" || !els.heroCard) {
+    document.body.classList.remove("home-hero-visible");
+    return;
+  }
+  const rect = els.heroCard.getBoundingClientRect();
+  const visible = rect.bottom > 90;
+  document.body.classList.toggle("home-hero-visible", visible);
+}
+
 // ---------------- Event Binding ----------------
 
 function bindEvents() {
@@ -1805,10 +1772,64 @@ function bindEvents() {
   els.openBlindBoxBtn?.addEventListener("click", openBlindBox);
   els.openTagBuilderBtn?.addEventListener("click", renderTagBuilderModal);
   els.openTasteReportBtn?.addEventListener("click", openTasteReport);
+  els.openBookmarksBtn?.addEventListener("click", openBookmarksModal);
+  els.openBlacklistBtn?.addEventListener("click", openBlacklistModal);
   els.closeFeatureModalBtn?.addEventListener("click", closeFeatureModal);
   els.featureModal?.addEventListener("click", (e) => {
     if (e.target === els.featureModal) {
       closeFeatureModal();
+      return;
+    }
+    const bmRemove = e.target.closest("[data-bm-remove]");
+    if (bmRemove) {
+      e.stopPropagation();
+      const [pid, pageNum] = bmRemove.dataset.bmRemove.split(":");
+      togglePageBookmark({ photoId: pid, pageNumber: Number(pageNum) });
+      openBookmarksModal();
+      updateBookmarkBtnLabel();
+      return;
+    }
+    const bmItem = e.target.closest("[data-bm-photo]");
+    if (bmItem) {
+      closeFeatureModal();
+      const aid = bmItem.dataset.bmAlbum;
+      const pid = bmItem.dataset.bmPhoto;
+      const pageNum = Number(bmItem.dataset.bmPage || "1") || 1;
+      if (aid && (!state.currentAlbum || String(state.currentAlbum.id) !== aid)) {
+        apiFetch(`/api/album/${encodeURIComponent(aid)}`)
+          .then((alb) => {
+            state.currentAlbum = alb;
+          })
+          .catch(() => {})
+          .finally(() => openReader(pid, { startPage: pageNum }));
+      } else {
+        openReader(pid, { startPage: pageNum });
+      }
+      return;
+    }
+    const blRemove = e.target.closest("[data-bl-remove]");
+    if (blRemove) {
+      const target = blRemove.dataset.blRemove;
+      saveBlacklist(loadBlacklist().filter((t) => t !== target));
+      refreshGridsForBlacklist();
+      openBlacklistModal();
+      return;
+    }
+    const blAdd = e.target.closest("[data-bl-add]");
+    if (blAdd) {
+      saveBlacklist([...loadBlacklist(), blAdd.dataset.blAdd]);
+      refreshGridsForBlacklist();
+      openBlacklistModal();
+      return;
+    }
+    if (e.target.closest("#blAddBtn")) {
+      const input = $("blCustomInput");
+      const val = input?.value?.trim();
+      if (val) {
+        saveBlacklist([...loadBlacklist(), val]);
+        refreshGridsForBlacklist();
+        openBlacklistModal();
+      }
       return;
     }
     const openBtn = e.target.closest("#blindboxOpenBtn");
@@ -1868,6 +1889,33 @@ function bindEvents() {
   els.heroSearchForm.addEventListener("submit", (e) => {
     e.preventDefault();
     performSearch(els.heroSearchInput.value, 1, "auto");
+  });
+
+  els.searchHistoryRow?.addEventListener("click", (e) => {
+    if (e.target.closest("#clearSearchHistoryBtn")) {
+      clearSearchHistory();
+      renderSearchHistory();
+      return;
+    }
+    const chip = e.target.closest("[data-search-history]");
+    if (chip) {
+      performSearch(chip.dataset.searchHistory, 1, "auto");
+    }
+  });
+
+  els.favFilterTabs?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-fav-filter]");
+    if (!btn) return;
+    state.favFilter = btn.dataset.favFilter;
+    els.favFilterTabs.querySelectorAll("[data-fav-filter]").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+    renderFavorites();
+  });
+
+  els.toggleShelfLayoutBtn?.addEventListener("click", () => {
+    state.shelfExpanded = !state.shelfExpanded;
+    renderFavorites();
   });
 
   els.clearHistoryBtn.addEventListener("click", () => {
@@ -2151,6 +2199,37 @@ function bindEvents() {
     if (state.readerMode === "double") renderSinglePage();
   });
 
+  els.readerSeamlessBtn?.addEventListener("click", () => {
+    state.readerSeamless = !state.readerSeamless;
+    localStorage.setItem(STORAGE_KEYS.READER_SEAMLESS, String(state.readerSeamless));
+    renderReaderToolbar();
+  });
+
+  els.readerFitBtn?.addEventListener("click", () => {
+    state.readerFit = state.readerFit === "height" ? "width" : "height";
+    localStorage.setItem(STORAGE_KEYS.READER_FIT, state.readerFit);
+    renderReaderToolbar();
+  });
+
+  els.readerBookmarkPageBtn?.addEventListener("click", () => {
+    const photo = state.currentPhoto;
+    if (!photo?.pages?.length) return;
+    const idx = Math.max(0, Math.min(photo.pages.length - 1, state.currentVisiblePage - 1));
+    const page = photo.pages[idx];
+    const added = togglePageBookmark({
+      albumId: state.currentAlbum?.id || photo.album_id,
+      albumTitle: state.currentAlbum?.title || photo.title,
+      photoId: photo.photo_id,
+      chapterTitle: photo.title,
+      pageNumber: page.number,
+      url: page.url,
+    });
+    updateBookmarkBtnLabel();
+    showToast(added ? `已收藏第 ${page.number} 页到单页书签` : `已取消第 ${page.number} 页书签`);
+  });
+
+  els.readerSavePageBtn?.addEventListener("click", saveCurrentReaderPage);
+
   els.readerFullscreenBtn?.addEventListener("click", async () => {
     try {
       if (!document.fullscreenElement) {
@@ -2244,12 +2323,12 @@ function bindEvents() {
     { passive: true }
   );
 
+  els.retryDownloadBtn?.addEventListener("click", () => {
+    downloader.retryFailed();
+  });
+
   els.cancelDownloadBtn.addEventListener("click", () => {
-    if (state.downloadController) {
-      state.downloadController.abort();
-    } else {
-      updateDownloadDock({ visible: false });
-    }
+    downloader.cancel();
   });
 
   els.backToTopBtn.addEventListener("click", () => {
@@ -2261,6 +2340,10 @@ function bindEvents() {
     () => {
       const y = window.scrollY || document.documentElement.scrollTop;
       els.backToTopBtn.classList.toggle("hidden", y < 420);
+
+      if (state.currentView === "home") {
+        updateHeroVisibility();
+      }
 
       if (state.currentView === "reader" && state.readerMode === "scroll") {
         const doc = document.documentElement;
@@ -2288,7 +2371,9 @@ async function init() {
   initTheme();
   renderFavorites();
   renderHistory();
+  renderSearchHistory();
   bindEvents();
+  updateHeroVisibility();
   try {
     await checkAuthStatus();
   } catch (err) {

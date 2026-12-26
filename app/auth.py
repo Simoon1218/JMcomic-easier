@@ -3,8 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import threading
 import time
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, Request, Response, status
 
@@ -12,6 +13,59 @@ from .config import settings
 
 SESSION_COOKIE_NAME = "jm_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600  # 7 days
+
+_LOGIN_WINDOW_SECONDS = 60
+_LOGIN_MAX_ATTEMPTS = 10
+_LOGIN_LOCKOUT_SECONDS = 300
+_login_lock = threading.Lock()
+_login_attempts: Dict[str, List[float]] = {}
+_login_lockouts: Dict[str, float] = {}
+
+
+def get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def check_login_rate_limit(request: Request) -> None:
+    ip = get_client_ip(request)
+    now = time.monotonic()
+    with _login_lock:
+        locked_until = _login_lockouts.get(ip, 0.0)
+        if locked_until > now:
+            remain = max(1, int(locked_until - now))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"尝试次数过多，请 {remain} 秒后再试",
+            )
+        if ip in _login_lockouts:
+            _login_lockouts.pop(ip, None)
+
+
+def record_login_failure(request: Request) -> None:
+    ip = get_client_ip(request)
+    now = time.monotonic()
+    with _login_lock:
+        if len(_login_attempts) > 512:
+            _login_attempts.clear()
+            _login_lockouts.clear()
+        recent = [ts for ts in _login_attempts.get(ip, []) if now - ts < _LOGIN_WINDOW_SECONDS]
+        recent.append(now)
+        _login_attempts[ip] = recent
+        if len(recent) >= _LOGIN_MAX_ATTEMPTS:
+            _login_lockouts[ip] = now + _LOGIN_LOCKOUT_SECONDS
+            _login_attempts.pop(ip, None)
+
+
+def clear_login_failures(request: Request) -> None:
+    ip = get_client_ip(request)
+    with _login_lock:
+        _login_attempts.pop(ip, None)
+        _login_lockouts.pop(ip, None)
 
 
 def _sign(payload: str) -> str:

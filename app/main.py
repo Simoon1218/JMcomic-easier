@@ -12,8 +12,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .auth import (
+    check_login_rate_limit,
+    clear_login_failures,
     clear_session_cookie,
     is_authenticated,
+    record_login_failure,
     require_auth,
     set_session_cookie,
     verify_password,
@@ -40,7 +43,27 @@ app = FastAPI(
     redoc_url=None,
 )
 
-app.add_middleware(GZipMiddleware, minimum_size=500)
+class SmartGZipMiddleware:
+    """Apply GZip only to compressible text/JSON routes, skipping binary image streams."""
+
+    def __init__(self, app_instance, minimum_size: int = 500) -> None:
+        self._raw_app = app_instance
+        self._gzip_app = GZipMiddleware(app_instance, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if (
+                path.startswith("/api/cover/")
+                or "/page/" in path
+                or path.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".ico"))
+            ):
+                await self._raw_app(scope, receive, send)
+                return
+        await self._gzip_app(scope, receive, send)
+
+
+app.add_middleware(SmartGZipMiddleware, minimum_size=500)
 
 
 @app.exception_handler(JmServiceError)
@@ -75,11 +98,14 @@ async def auth_status(request: Request):
 
 @app.post("/api/auth/login")
 async def auth_login(payload: LoginPayload, request: Request, response: Response):
+    check_login_rate_limit(request)
     if not verify_password(payload.password):
+        record_login_failure(request)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="访问口令不正确",
         )
+    clear_login_failures(request)
     set_session_cookie(response, request)
     return {"ok": True, "auth_enabled": settings.auth_enabled}
 

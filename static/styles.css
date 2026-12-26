@@ -2218,3 +2218,248 @@ html[data-device="mobile"] .reader-tools-drawer {
     display: none;
   }
 }
+
+/* ---------------- v9 Enhancements ---------------- */
+
+/* Hide duplicate topbar search while Hero search is visible on Home */
+body.home-hero-visible .header-search {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-4px);
+}
+
+.header-search {
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+@media (max-width: 768px) {
+  body.home-hero-visible .header-search {
+    display: none;
+  }
+}
+
+/* Search History Chips under Hero */
+.search-history-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.search-history-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.search-history-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* Compact Horizontal Favorites Shelf */
+.shelf-filters {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: 8px;
+}
+
+.comic-shelf-row {
+  display: flex !important;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 14px;
+  padding-bottom: 8px;
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
+}
+
+.comic-shelf-row .comic-card {
+  flex: 0 0 164px;
+  scroll-snap-align: start;
+}
+
+@media (max-width: 768px) {
+  .comic-shelf-row .comic-card {
+    flex: 0 0 138px;
+  }
+}
+
+/* Progress Badge on Shelf Cards */
+.comic-progress-badge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  right: 8px;
+  background: rgba(10, 12, 20, 0.78);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+/* Lazy Cover Queue Smooth Reveal */
+.comic-cover-wrap img[data-src] {
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+
+.comic-cover-wrap img.cover-loaded {
+  opacity: 1;
+}
+
+/* Blacklist Blur Mask */
+.comic-card.is-blacklisted .comic-cover-wrap img {
+  filter: blur(14px) brightness(0.6);
+  transform: scale(1.06);
+}
+
+.comic-card.is-blacklisted:hover .comic-cover-wrap img {
+  filter: blur(5px) brightness(0.8);
+}
+
+.blacklist-mask-badge {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  text-align: center;
+  background: rgba(10, 11, 18, 0.45);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  pointer-events: none;
+  gap: 4px;
+}
+
+.blacklist-mask-badge span {
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.85;
+}
+
+/* Reader Seamless Strip Mode */
+.reader-canvas.seamless {
+  gap: 0;
+}
+
+.reader-canvas.seamless .reader-page-box {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Reader Fit-Height Mode (Single / Double) */
+.reader-canvas.fit-height .reader-page-box {
+  width: auto !important;
+  max-width: 100%;
+  background: transparent;
+  box-shadow: none;
+}
+
+.reader-canvas.fit-height .reader-page-box img {
+  max-height: calc(100vh - 130px);
+  width: auto;
+  max-width: 100%;
+  margin: 0 auto;
+  border-radius: 8px;
+}
+
+.reader-canvas.fit-height .reader-spread {
+  width: auto;
+  max-width: 100%;
+}
+
+/* Reader Tap/Double-Click Zoom */
+.reader-page-box.zoomed {
+  overflow: auto;
+  max-height: 90vh;
+  cursor: zoom-out !important;
+}
+
+.reader-page-box.zoomed img {
+  width: 175% !important;
+  max-width: none !important;
+  max-height: none !important;
+}
+
+/* Download Dock Buttons & Back-to-Top Avoidance */
+.download-dock-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+body.has-download-dock .back-to-top {
+  bottom: 132px;
+}
+
+/* Bookmark List inside Modal */
+.bookmark-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bookmark-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.bookmark-item:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.bookmark-thumb {
+  width: 48px;
+  height: 64px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--bg-hover);
+  flex-shrink: 0;
+}
+
+.bookmark-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.bookmark-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bookmark-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}

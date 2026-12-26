@@ -78,8 +78,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 7860
 | `AUTH_SECRET` | 启动随机生成 | 会话 Cookie 签名密钥，建议固定为随机字符串 |
 | `JM_PROXY` | 空 | 代理地址（如 `http://127.0.0.1:7890`），海外云平台通常留空 |
 | `JM_CLIENT_IMPL` | `api` | `jmcomic` 客户端模式：`api`（推荐）或 `html` |
-| `CACHE_MAX_MB` | `120` | 临时解密图片 LRU 磁盘缓存上限（MB） |
-| `JM_WORKERS` | `6` | 后端抓取/解密并发线程数 |
+| `CACHE_MAX_MB` | `50` | 临时解密图片 LRU 磁盘缓存上限（MB） |
+| `JM_WORKERS` | `2` | 后端抓取/解密并发线程数（Render 免费版建议 2） |
 | `PORT` | `7860` | Web 服务监听端口 |
 
 ---

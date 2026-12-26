@@ -28,6 +28,35 @@ async function decodeImageDimensions(blob) {
   });
 }
 
+function detectJpegColorSpace(bytes) {
+  // Parse JPEG SOF0/SOF1/SOF2 marker to read number of color components
+  let i = 2;
+  while (i + 9 < bytes.length) {
+    if (bytes[i] !== 0xff) break;
+    while (i < bytes.length && bytes[i] === 0xff) i++;
+    if (i >= bytes.length) break;
+    const marker = bytes[i++];
+    if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+    if (marker >= 0xd0 && marker <= 0xd8) continue;
+    if (i + 2 > bytes.length) break;
+    const segLen = (bytes[i] << 8) | bytes[i + 1];
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      const components = bytes[i + 7];
+      if (components === 1) return "/DeviceGray";
+      if (components === 4) return "/DeviceCMYK";
+      return "/DeviceRGB";
+    }
+    if (segLen < 2) break;
+    i += segLen;
+  }
+  return "/DeviceRGB";
+}
+
 async function blobToJpegEntry(blob) {
   const rawBytes = new Uint8Array(await blob.arrayBuffer());
   const isJpeg =
@@ -41,7 +70,12 @@ async function blobToJpegEntry(blob) {
 
   if (isJpeg) {
     if (decoded.bitmap?.close) decoded.bitmap.close();
-    return { width, height, jpegBytes: rawBytes };
+    return {
+      width,
+      height,
+      jpegBytes: rawBytes,
+      colorSpace: detectJpegColorSpace(rawBytes),
+    };
   }
 
   // Convert PNG/WebP/GIF to baseline JPEG via canvas
@@ -62,7 +96,7 @@ async function blobToJpegEntry(blob) {
     );
   });
   const jpegBytes = new Uint8Array(await jpegBlob.arrayBuffer());
-  return { width, height, jpegBytes };
+  return { width, height, jpegBytes, colorSpace: "/DeviceRGB" };
 }
 
 /**
@@ -113,7 +147,7 @@ export async function createPdfBlob(blobs, onProgress) {
 
   // Pages, Contents, Images
   for (let i = 0; i < pageCount; i++) {
-    const { width, height, jpegBytes } = images[i];
+    const { width, height, jpegBytes, colorSpace } = images[i];
     const pageObjId = 3 + i * 3;
     const contentObjId = 4 + i * 3;
     const imageObjId = 5 + i * 3;
@@ -138,7 +172,7 @@ export async function createPdfBlob(blobs, onProgress) {
     offsets[imageObjId] = byteOffset;
     pushChunk(
       `${imageObjId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} ` +
-        `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.byteLength} >>\nstream\n`
+        `/ColorSpace ${colorSpace || "/DeviceRGB"} /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.byteLength} >>\nstream\n`
     );
     pushChunk(jpegBytes);
     pushChunk("\nendstream\nendobj\n");
